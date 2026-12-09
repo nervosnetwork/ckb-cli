@@ -35,6 +35,7 @@ pub const PLUGIN_FILENAME_EXT: &str = "exe";
 pub const ACCOUNT_SOURCE_FS: &str = "Local File System";
 
 pub struct PluginManager {
+    pub(crate) keystore_dir: PathBuf,
     plugin_dir: PathBuf,
     plugins: HashMap<String, (Plugin, PluginConfig)>,
     daemon_processes: HashMap<String, PluginProcess>,
@@ -162,6 +163,7 @@ impl PluginManager {
         let jsonrpc_id = Arc::new(AtomicU64::new(0));
 
         Ok(PluginManager {
+            keystore_dir: ckb_cli_dir.join(crate::utils::other::KEYSTORE_DIRNAME),
             plugin_dir,
             plugins,
             daemon_processes,

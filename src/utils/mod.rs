@@ -8,6 +8,7 @@ pub mod json_color;
 pub mod mock_tx_helper;
 pub mod other;
 pub mod printer;
+pub mod quantum;
 pub mod rpc;
 pub mod signer;
 pub mod tx_helper;

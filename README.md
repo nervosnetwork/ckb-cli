@@ -6,7 +6,7 @@ CKB command line tool
     rpc         Invoke RPC call to node
     account     Manage accounts
     mock-tx     Handle mock transactions (verify/send)
-    tx          Handle common sighash/multisig transaction
+    tx          Build and sign sighash, multisig and quantum-resistant transactions
     util        Utilities
     molecule    Molecule encode/decode utilities
     wallet      Transfer / query balance (with local index) / key utils
@@ -42,6 +42,14 @@ Show available commands
 ckb-cli --help
 # RPC help doc
 ckb-cli rpc --help
+```
+
+### Quantum-resistant accounts
+
+ckb-cli supports the [quantum-resistant-lock-script](https://github.com/cryptape/quantum-resistant-lock-script).
+
+```sh
+ckb-cli account new-quantum
 ```
 
 ### Example: Get tip header (yaml output format)

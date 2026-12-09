@@ -8,10 +8,7 @@ use std::str::FromStr;
 use ckb_jsonrpc_types as json_types;
 use ckb_jsonrpc_types::JsonBytes;
 use ckb_sdk::constants::MultisigScript;
-use ckb_sdk::{
-    constants::SECP_SIGNATURE_SIZE, unlock::MultisigConfig, Address, AddressPayload, HumanCapacity,
-    NetworkType,
-};
+use ckb_sdk::{unlock::MultisigConfig, Address, AddressPayload, HumanCapacity, NetworkType};
 use ckb_types::{
     bytes::Bytes,
     core::Capacity,
@@ -32,14 +29,15 @@ use crate::plugin::{KeyStoreHandler, PluginManager, SignTarget};
 use crate::utils::{
     arg,
     arg_parser::{
-        AddressParser, ArgParser, CapacityParser, FilePathParser, FixedHashParser, FromStrParser,
-        HexParser, PrivkeyPathParser, PrivkeyWrapper,
+        AccountId, AddressParser, ArgParser, CapacityParser, FilePathParser, FixedHashParser,
+        FromStrParser, HexParser, PrivkeyPathParser,
     },
     genesis_info::GenesisInfo,
     other::{
         check_capacity, get_genesis_info, get_live_cell, get_live_cell_with_cache,
         get_network_type, get_privkey_signer, get_to_data, h160_from_slice, read_password,
     },
+    quantum::{self, QuantumAccount},
     rpc::HttpRpcClient,
     tx_helper::{SignerFn, TxHelper},
 };
@@ -102,7 +100,7 @@ impl<'a> TxSubCommand<'a> {
             .about(ALLOW_ZERO_LOCK_HELP_MSG);
 
         App::new(name)
-            .about("Handle common sighash/multisig transaction")
+            .about("Build and sign sighash, multisig and quantum-resistant transactions")
             .subcommands(vec![
                 App::new("init")
                     .about("Init a common (sighash/multisig) transaction")
@@ -126,7 +124,7 @@ impl<'a> TxSubCommand<'a> {
                     )
                     .arg(arg_tx_file.clone()),
                 App::new("add-input")
-                    .about("Add cell input (with secp/multisig lock)")
+                    .about("Add cell input (with sighash, multisig or quantum-resistant lock)")
                     .arg(
                         Arg::with_name("tx-hash")
                             .long("tx-hash")
@@ -148,6 +146,17 @@ impl<'a> TxSubCommand<'a> {
                     .arg(arg_skip_check.clone()),
                 App::new("add-output")
                     .about("Add cell output")
+                    .arg(
+                        Arg::with_name("to-quantum-address")
+                            .long("to-quantum-address")
+                            .takes_value(true)
+                            .conflicts_with_all(&[
+                                "to-sighash-address",
+                                "to-short-multisig-address",
+                                "to-long-multisig-address",
+                            ])
+                            .about("Recipient using the deployed quantum-resistant lock"),
+                    )
                     .arg(
                         Arg::with_name("to-sighash-address")
                             .long("to-sighash-address")
@@ -176,7 +185,6 @@ impl<'a> TxSubCommand<'a> {
                         Arg::with_name("to-long-multisig-address")
                             .long("to-long-multisig-address")
                             .takes_value(true)
-                            .requires("multisig-code-hash")
                             .validator(|input| {
                                 AddressParser::new_multisig(MultisigScript::Legacy)
                                     .validate(input)
@@ -197,32 +205,30 @@ impl<'a> TxSubCommand<'a> {
                             .takes_value(true)
                             .required(true)
                             .validator(|input| match HexParser.parse(input) {
-                                Ok(ref data) if data.len() == 20 || data.len() == 28 => Ok(()),
+                                Ok(ref data) if matches!(data.len(), 20 | 28 | 32) => Ok(()),
                                 Ok(ref data) => Err(format!("invalid data length: {}", data.len())),
                                 Err(err) => Err(err),
                             })
-                            .about("The lock_arg of input lock script (20 bytes or 28 bytes)"),
+                            .about("The lock_arg of input lock script (20, 28 or 32 bytes)"),
                     )
                     .arg(
                         Arg::with_name("signature")
                             .long("signature")
                             .takes_value(true)
                             .required(true)
-                            .validator(|input| match HexParser.parse(input) {
-                                Ok(ref data) if data.len() == SECP_SIGNATURE_SIZE => Ok(()),
-                                Ok(ref data) => Err(format!("invalid data length: {}", data.len())),
-                                Err(err) => Err(err),
-                            })
-                            .about("The signature"),
+                            .validator(|input| HexParser.validate(input))
+                            .about(
+                                "Signature (complete witness lock for quantum-resistant inputs)",
+                            ),
                     )
                     .arg(arg_tx_file.clone()),
                 App::new("info")
                     .about("Show detail of this multisig transaction (capacity, tx-fee, etc.)")
                     .arg(arg_tx_file.clone()),
                 App::new("sign-inputs")
-                    .about("Sign all sighash/multisig inputs in this transaction")
-                    .arg(arg::privkey_path().required_unless(arg::from_account().get_name()))
-                    .arg(arg::from_account().required_unless(arg::privkey_path().get_name()))
+                    .about("Sign matching inputs in this transaction")
+                    .arg(arg::privkey_path().required_unless("from-account"))
+                    .arg(arg::signing_account())
                     .arg(arg_tx_file.clone())
                     .arg(
                         Arg::with_name("add-signatures")
@@ -253,6 +259,48 @@ impl<'a> TxSubCommand<'a> {
                     .arg(arg_threshold.clone())
                     .arg(arg_since_absolute_epoch.clone()),
             ])
+    }
+
+    fn sign_inputs(
+        &mut self,
+        helper: &TxHelper,
+        network: NetworkType,
+        m: &ArgMatches,
+    ) -> Result<HashMap<Bytes, Bytes>, String> {
+        let account = m
+            .value_of("from-account")
+            .map(|input| AccountId::parse(input, Some(network)))
+            .transpose()?;
+        let skip_check = m.is_present("skip-check");
+        let mut signer = match account {
+            Some(AccountId::Quantum(arg)) => {
+                quantum::deployment(network)?;
+                let key = QuantumAccount::unlock(&self.plugin_mgr.keystore_dir, &arg)?;
+                return helper.sign_quantum_inputs(
+                    &key,
+                    network,
+                    |point| get_live_cell(self.rpc_client, point, true),
+                    skip_check,
+                );
+            }
+            Some(AccountId::Sighash(arg)) => {
+                let password = if self.plugin_mgr.keystore_require_password() {
+                    Some(read_password(false, None)?)
+                } else {
+                    None
+                };
+                let keystore = self.plugin_mgr.keystore_handler();
+                let new_client = HttpRpcClient::new(self.rpc_client.url().to_owned());
+                get_keystore_signer(keystore, new_client, arg, password)
+            }
+            None => get_privkey_signer(PrivkeyPathParser.from_matches(m, "privkey-path")?),
+        };
+        let mut cache = HashMap::new();
+        let get_cell = |point, with_data| {
+            get_live_cell_with_cache(&mut cache, self.rpc_client, point, with_data)
+                .map(|(output, _)| output)
+        };
+        helper.sign_inputs(&mut signer, get_cell, skip_check)
     }
 }
 
@@ -342,7 +390,6 @@ impl CliSubCommand for TxSubCommand<'_> {
                 };
 
                 let to_data = get_to_data(m)?;
-                check_capacity(capacity, to_data.len())?;
                 if let Some(address) = to_long_multisig_address_opt.as_ref() {
                     let payload = address.payload();
                     if payload.args().len() != 28 {
@@ -352,7 +399,16 @@ impl CliSubCommand for TxSubCommand<'_> {
                         ));
                     }
                 }
+                let to_quantum: Option<Address> = AddressParser::default()
+                    .set_network(network)
+                    .from_matches_opt(m, "to-quantum-address")?;
+                if let Some(address) = &to_quantum {
+                    if !quantum::is_quantum_address(address, network) {
+                        return Err(format!("Invalid quantum-resistant address for {network}"));
+                    }
+                }
                 let lock_script = to_sighash_address_opt
+                    .or(to_quantum)
                     .or(to_short_multisig_address_opt)
                     .or(to_long_multisig_address_opt)
                     .map(|address| Script::from(address.payload()))
@@ -362,6 +418,7 @@ impl CliSubCommand for TxSubCommand<'_> {
                     .lock(lock_script)
                     .build();
 
+                check_capacity(&output, to_data.len())?;
                 modify_tx_file(&tx_file, network, |helper| {
                     helper.add_output(output, to_data);
                     Ok(())
@@ -491,58 +548,8 @@ impl CliSubCommand for TxSubCommand<'_> {
             }
             ("sign-inputs", Some(m)) => {
                 let tx_file: PathBuf = FilePathParser::new(true).from_matches(m, "tx-file")?;
-                let privkey_opt: Option<PrivkeyWrapper> =
-                    PrivkeyPathParser.from_matches_opt(m, "privkey-path")?;
-                let account_opt: Option<H160> = m
-                    .value_of("from-account")
-                    .map(|input| {
-                        FixedHashParser::<H160>::default()
-                            .parse(input)
-                            .or_else(|err| {
-                                let result: Result<Address, String> = AddressParser::new_sighash()
-                                    .set_network(network)
-                                    .parse(input);
-                                result
-                                    .and_then(|address| {
-                                        h160_from_slice(
-                                            address.payload().args().as_ref(),
-                                            "address",
-                                        )
-                                    })
-                                    .map_err(|_| err)
-                            })
-                    })
-                    .transpose()?;
-                let skip_check: bool = m.is_present("skip-check");
-
-                let mut signer = if let Some(privkey) = privkey_opt {
-                    get_privkey_signer(privkey)
-                } else {
-                    let password = if self.plugin_mgr.keystore_require_password() {
-                        Some(read_password(false, None)?)
-                    } else {
-                        None
-                    };
-                    let account = account_opt.unwrap();
-                    let keystore = self.plugin_mgr.keystore_handler();
-                    let new_client = HttpRpcClient::new(self.rpc_client.url().to_owned());
-                    get_keystore_signer(keystore, new_client, account, password)
-                };
-
-                let mut live_cell_cache: HashMap<(OutPoint, bool), (CellOutput, Bytes)> =
-                    Default::default();
-                let get_live_cell = |out_point: OutPoint, with_data: bool| {
-                    get_live_cell_with_cache(
-                        &mut live_cell_cache,
-                        self.rpc_client,
-                        out_point,
-                        with_data,
-                    )
-                    .map(|(output, _)| output)
-                };
-
                 let signatures = modify_tx_file(&tx_file, network, |helper| {
-                    let signatures = helper.sign_inputs(&mut signer, get_live_cell, skip_check)?;
+                    let signatures = self.sign_inputs(helper, network, m)?;
                     if m.is_present("add-signatures") {
                         for (lock_arg, signature) in signatures.clone() {
                             helper.add_signature(lock_arg, signature)?;
@@ -666,8 +673,11 @@ fn print_cell_info(
     data_len: usize,
     type_script_empty: bool,
 ) {
+    let is_quantum = quantum::is_quantum_script(&lock);
     let address_payload = AddressPayload::from(lock);
-    let lock_kind = if [
+    let lock_kind = if is_quantum {
+        "quantum-resistant"
+    } else if [
         MultisigScript::Legacy.script_id().code_hash.pack(),
         MultisigScript::V2.script_id().code_hash.pack(),
     ]

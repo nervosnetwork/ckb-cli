@@ -1,7 +1,12 @@
-use ckb_sdk::{constants::MultisigScript, traits::DefaultCellDepResolver};
+use ckb_sdk::{
+    constants::{MultisigScript, GENESIS_BLOCK_HASH_MAINNET, GENESIS_BLOCK_HASH_TESTNET},
+    traits::DefaultCellDepResolver,
+    NetworkType,
+};
 use ckb_types::{
     core::{BlockView, HeaderView},
     packed::CellDep,
+    prelude::*,
 };
 
 #[allow(dead_code)]
@@ -13,8 +18,19 @@ pub struct GenesisInfo {
 
 impl GenesisInfo {
     pub fn from_block(block: &BlockView) -> Result<GenesisInfo, String> {
-        let cell_dep_resolver =
+        let mut cell_dep_resolver =
             DefaultCellDepResolver::from_genesis(block).map_err(|err| err.to_string())?;
+        let network = if block.hash() == GENESIS_BLOCK_HASH_MAINNET.pack() {
+            Some(NetworkType::Mainnet)
+        } else if block.hash() == GENESIS_BLOCK_HASH_TESTNET.pack() {
+            Some(NetworkType::Testnet)
+        } else {
+            None
+        };
+        if let Some(network) = network {
+            let (id, dep) = super::quantum::deployment(network)?;
+            cell_dep_resolver.insert(id, dep, "quantum-resistant-lock".into());
+        }
         let genesis_header = block.header();
         Ok(GenesisInfo {
             cell_dep_resolver,
