@@ -1,6 +1,7 @@
 # -D clippy::fallible_impl_from
 CLIPPY_OPTS := -D warnings -D clippy::clone_on_ref_ptr -D clippy::enum_glob_use \
 	-A clippy::mutable_key_type -A clippy::upper_case_acronyms
+CKB_VERSION := v0.210.0
 
 fmt:
 	cargo fmt --all -- --check
@@ -17,7 +18,7 @@ ci: fmt clippy test security-audit check-crates check-licenses
 	git diff --exit-code Cargo.lock
 
 integration:
-	bash devtools/ci/integration.sh v0.209.0 $(ARGS)
+	bash devtools/ci/integration.sh $(CKB_VERSION) $(ARGS)
 
 integration-spec:
 	@if [ -z "$(SPEC)" ]; then \
@@ -25,7 +26,7 @@ integration-spec:
 		echo "Example: make integration-spec SPEC=deploy_type_id"; \
 		exit 1; \
 	fi
-	bash devtools/ci/integration.sh v0.209.0 --spec=$(SPEC)
+	bash devtools/ci/integration.sh $(CKB_VERSION) --spec=$(SPEC)
 
 prod: ## Build binary with release profile.
 	cargo build --locked --release

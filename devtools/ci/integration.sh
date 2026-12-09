@@ -8,20 +8,36 @@ BRANCH="${1:-master}"
 cp -f Cargo.lock test/Cargo.lock
 rm -rf test/target && ln -snf ../target/ test/target
 
+make prod
 mkdir -p ../ckb-cli-integration
 cd ../ckb-cli-integration
 
-cd ${CKB_CLI_DIR}
-make prod
-cd ../ckb-cli-integration
-
-if [[ "$BRANCH" == v* ]] && [[ "$(uname)" != Darwin ]]
-then
-    if [ ! -f "ckb_${BRANCH}_x86_64-unknown-linux-gnu.tar.gz" ]; then
-        curl -L -O "https://github.com/nervosnetwork/ckb/releases/download/${BRANCH}/ckb_${BRANCH}_x86_64-unknown-linux-gnu.tar.gz"
-        tar -xzf "ckb_${BRANCH}_x86_64-unknown-linux-gnu.tar.gz"
+if [[ "$BRANCH" == v* ]]; then
+    platform="$(uname -s)-$(uname -m)"
+    case "$platform" in
+        Darwin-arm64)  asset=aarch64-apple-darwin-portable.zip ;;
+        Darwin-x86_64) asset=x86_64-apple-darwin-portable.zip ;;
+        Linux-x86_64)  asset=x86_64-unknown-linux-gnu-portable.tar.gz ;;
+        Linux-aarch64) asset=aarch64-unknown-linux-gnu.tar.gz ;;
+        *) echo "No CKB release binary configured for $platform" >&2; exit 1 ;;
+    esac
+    archive="ckb_${BRANCH}_${asset}"
+    package="ckb_${BRANCH}_${asset%%.*}"
+    CKB_BIN="$(pwd)/$package/ckb"
+    if [[ ! -x "$CKB_BIN" ]]; then
+        (
+            tmp_dir=$(mktemp -d "./.ckb-download.XXXXXX")
+            trap 'rm -rf "$tmp_dir"' EXIT
+            curl -fL --retry 3 "https://github.com/nervosnetwork/ckb/releases/download/$BRANCH/$archive" -o "$tmp_dir/$archive"
+            if [[ "$archive" == *.zip ]]; then
+                unzip -q "$tmp_dir/$archive" "$package/ckb" -d "$tmp_dir"
+            else
+                tar -xzf "$tmp_dir/$archive" -C "$tmp_dir" "$package/ckb"
+            fi
+            mkdir -p "$package"
+            mv "$tmp_dir/$package/ckb" "$CKB_BIN"
+        )
     fi
-    CKB_BIN="$(pwd)/ckb_${BRANCH}_x86_64-unknown-linux-gnu/ckb"
 else
     if [ -d "ckb" ]; then
         cd ckb
