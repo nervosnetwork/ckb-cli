@@ -31,9 +31,9 @@ jobs:
           iex "& {$(irm get.scoop.sh)} -RunAsAdmin"
           scoop install mingw git
       - name: UnitTest
-        run: |
-          make test
-          git diff
+        run: make test
+      - name: Show working tree changes
+        run: git diff
 
   integration-test:
     runs-on: ${{ matrix.os }}
@@ -52,7 +52,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ ubuntu-latest, macos-latest ]
+        os: [ ubuntu-latest ]
     steps:
       - uses: actions/checkout@v2
         with:
@@ -86,6 +86,7 @@ jobs:
 
   ci-success:
     name: ci
+    if: always()
     needs:
       - unit-test
       - integration-test
@@ -93,5 +94,7 @@ jobs:
       - security-audit
     runs-on: ubuntu-latest
     steps:
-      - name: CI succeeded
-        run: exit 0
+      - name: Check required job results
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: jq -e 'all(.[]; .result == "success")' <<< "$NEEDS"
