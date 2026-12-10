@@ -106,14 +106,6 @@ threshold = 1
             privkey_path
         ));
 
-        // Debug: Print deployment info file content
-        if info_file.exists() {
-            let info_content = fs::read_to_string(&info_file).unwrap();
-            println!("DEBUG: deployment_info.json content:\n{}", info_content);
-        } else {
-            println!("DEBUG: deployment_info.json does not exist");
-        }
-
         // Debug: List migration files
         let migration_files: Vec<_> = fs::read_dir(&migration_dir)
             .unwrap()
