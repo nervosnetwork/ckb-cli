@@ -59,14 +59,15 @@ impl<'a> ApiServerSubCommand<'a> {
             )
             .arg(
                 arg::privkey_path()
-                 .about("Private key file path (only read first line)")
+                 .requires("auth-token")
+                 .about("Private key file path (only read first line, requires --auth-token)")
             )
             .arg(
                 Arg::with_name("auth-token")
                     .long("auth-token")
                     .takes_value(true)
                     .validator(validate_auth_token)
-                    .about("Token that clients must send in the `Authorization: Bearer <token>` header (without it, requests are not authenticated)"),
+                    .about("Token that clients must send in the `Authorization: Bearer <token>` header (required with --privkey-path; without it, requests are not authenticated)"),
             )
     }
 }
@@ -77,6 +78,12 @@ impl CliSubCommand for ApiServerSubCommand<'_> {
             FromStrParser::<SocketAddr>::new().from_matches(matches, "listen")?;
         let privkey_path: Option<String> = matches.value_of("privkey-path").map(Into::into);
         let auth_token = matches.value_of("auth-token");
+
+        if privkey_path.is_some() && auth_token.is_none() {
+            return Err(
+                "--auth-token is required when --privkey-path is given, otherwise anyone who can reach the server could call `transfer`".to_string(),
+            );
+        }
 
         let network_result = get_network_type(self.rpc_client);
         if privkey_path.is_some() && listen_addr.ip() != IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)) {
@@ -120,13 +127,8 @@ impl CliSubCommand for ApiServerSubCommand<'_> {
         log::info!("Listen on {}", listen_addr);
         if auth_token.is_none() {
             eprintln!(
-                "WARNING: --auth-token is not given, so requests are not authenticated. Any program or website that can reach {} can call every method{}.",
+                "WARNING: --auth-token is not given, so requests are not authenticated. Any program or website that can reach {} can call every method.",
                 listen_addr,
-                if address_opt.is_some() {
-                    ", including `transfer`, which spends from the given private key"
-                } else {
-                    ""
-                }
             );
         }
         RpcServer::start(&listen_addr, io_handler, auth_token).wait();
@@ -639,6 +641,43 @@ mod tests {
         assert_eq!(with_token.value_of("auth-token"), Some(TOKEN));
         // `--listen` is optional and falls back to its default
         assert_eq!(with_token.value_of("listen"), Some("127.0.0.1:3000"));
+    }
+
+    #[test]
+    fn test_privkey_path_requires_auth_token() {
+        let privkey_path = std::env::temp_dir().join(format!(
+            "ckb-cli-api-server-test-privkey-{}",
+            std::process::id()
+        ));
+        std::fs::write(
+            &privkey_path,
+            "0x0000000000000000000000000000000000000000000000000000000000000001\n",
+        )
+        .unwrap();
+        let privkey_path = privkey_path.to_str().unwrap();
+
+        let without_token = ApiServerSubCommand::subcommand("server").try_get_matches_from(vec![
+            "server",
+            "--privkey-path",
+            privkey_path,
+        ]);
+        assert_eq!(
+            without_token.unwrap_err().kind,
+            clap::ErrorKind::MissingRequiredArgument
+        );
+
+        let with_token = ApiServerSubCommand::subcommand("server")
+            .try_get_matches_from(vec![
+                "server",
+                "--privkey-path",
+                privkey_path,
+                "--auth-token",
+                TOKEN,
+            ])
+            .unwrap();
+        assert_eq!(with_token.value_of("privkey-path"), Some(privkey_path));
+        assert_eq!(with_token.value_of("auth-token"), Some(TOKEN));
+        let _ = std::fs::remove_file(privkey_path);
     }
 
     fn transfer_args(force_small_change_as_fee: serde_json::Value) -> serde_json::Value {
