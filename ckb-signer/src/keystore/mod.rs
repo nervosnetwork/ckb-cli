@@ -28,9 +28,9 @@ use uuid::Uuid;
 pub use error::Error;
 pub use passphrase::{CipherParams, Crypto, KdfParams, ScryptParams, ScryptType};
 
-const KEYSTORE_VERSION: u32 = 3;
+pub const KEYSTORE_VERSION: u32 = 3;
 // FIXME: remove this
-const KEYSTORE_ORIGIN: &str = "ckb-cli";
+pub const KEYSTORE_ORIGIN: &str = "ckb-cli";
 pub const CKB_ROOT_PATH: &str = "m/44'/309'/0'";
 
 pub struct KeyStore {
@@ -68,6 +68,14 @@ impl KeyStore {
         };
         key_store.refresh_dir()?;
         Ok(key_store)
+    }
+
+    pub fn keys_dir(&self) -> &Path {
+        &self.keys_dir
+    }
+
+    pub fn scrypt_type(&self) -> ScryptType {
+        self.storage.scrypt_type
     }
 
     pub fn new_account(&mut self, password: &[u8]) -> Result<H160, Error> {
@@ -305,6 +313,7 @@ impl KeyStore {
                 if let Some((hash160, ckb_root_opt)) = filename
                     .rsplit_once("--")
                     .map(|x| x.1)
+                    .filter(|suffix| suffix.len() == 40)
                     .and_then(|hash160_hex| {
                         let mut hash160_bin = [0u8; 20];
                         hex_decode(hash160_hex.as_bytes(), &mut hash160_bin)
@@ -731,6 +740,10 @@ impl Key {
     }
 
     pub fn filename(&self) -> String {
+        Self::filename_for(self.hash160())
+    }
+
+    pub fn filename_for(lock_arg: &impl fmt::LowerHex) -> String {
         let utc_now = Utc::now();
         let date = utc_now.date_naive();
         let time = utc_now.time();
@@ -743,7 +756,7 @@ impl Key {
             time.minute(),
             time.second(),
             time.nanosecond(),
-            self.hash160(),
+            lock_arg,
         )
     }
 

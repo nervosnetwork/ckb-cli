@@ -1,6 +1,6 @@
 use crate::utils::arg_parser::{
-    AddressParser, ArgParser, CapacityParser, FilePathParser, FixedHashParser, FromStrParser,
-    HexParser, OutPointParser, PrivkeyPathParser, PubkeyHexParser,
+    AccountId, AddressParser, ArgParser, CapacityParser, FilePathParser, FixedHashParser,
+    FromStrParser, HexParser, OutPointParser, PrivkeyPathParser, PubkeyHexParser,
 };
 use ckb_types::H160;
 use clap::Arg;
@@ -11,6 +11,20 @@ pub fn privkey_path<'a>() -> Arg<'a> {
         .takes_value(true)
         .validator(|input| PrivkeyPathParser.validate(input))
         .about("Private key file path (only read first line)")
+}
+
+pub fn account_lock_arg<'a>() -> Arg<'a> {
+    lock_arg()
+        .validator(AccountId::lock_arg)
+        .about("Account lock argument (20 bytes for sighash, 32 bytes for SLH-DSA)")
+}
+
+pub fn signing_account<'a>() -> Arg<'a> {
+    from_account()
+        .validator(|input| AccountId::parse(input, None))
+        .about("Sighash or SLH-DSA account lock argument or address")
+        .required_unless("privkey-path")
+        .conflicts_with("privkey-path")
 }
 
 pub fn pubkey<'a>() -> Arg<'a> {
