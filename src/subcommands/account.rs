@@ -11,16 +11,19 @@ use ckb_signer::{Key, KeyStore, MasterPrivKey};
 use ckb_types::{packed::Script, prelude::*, H160, H256};
 use clap::{App, Arg, ArgMatches};
 use faster_hex::hex_string;
+use pkcs8::der::SecretDocument;
+use zeroize::Zeroizing;
 
 use super::{CliSubCommand, Output};
-use crate::plugin::PluginManager;
+use crate::plugin::{PluginManager, ACCOUNT_SOURCE_FS};
 use crate::utils::{
-    arg::lock_arg,
+    arg::{account_lock_arg, lock_arg},
     arg_parser::{
-        ArgParser, ExtendedPrivkeyPathParser, FilePathParser, FixedHashParser, FromStrParser,
-        HexParser, PrivkeyPathParser, PrivkeyWrapper,
+        AccountId, ArgParser, ExtendedPrivkeyPathParser, FilePathParser, FixedHashParser,
+        FromStrParser, HexParser, PrivkeyPathParser, PrivkeyWrapper,
     },
     other::{address_json, h160_from_slice, read_password},
+    quantum::{self, QuantumAccount},
 };
 
 pub struct AccountSubCommand<'a> {
@@ -70,16 +73,32 @@ impl<'a> AccountSubCommand<'a> {
                     .long_about("List all accounts. There are two kinds of account item indicated by `source` field:
 
   When `source` is \"Local File System\" means the account is stored in json keystore file, the output fields are:
-    * lock_arg: The blake2b160 hash of the public key.
+    * lock_arg: The 20-byte sighash or 32-byte SLH-DSA account identifier.
+    * parameter_set: The FIPS 205 parameter set for SLH-DSA accounts.
     * lock_hash: The lock script hash of secp256k1_blake160_sighash_all lock (See [1]).
     * has_ckb_pubkey_derivation_root_path: The CKB public key derivation root path (m/44'/309'/0') is stored so that password is not required to do public key derivation.
-    * address: The Mainnet/Testnet addresses of secp256k1_blake160_sighash_all lock (See [1]).
+    * address: The Mainnet/Testnet addresses of the account.
 
   When `source` is \"[plugin]: xxx_keysotre_plugin\" means the account is stored in keystore plugin (Ledger plugin like [2]). If the account metadata is imported by `ckb-cli account import-from-plugin` the output fields are just like \"Local File System\". If the account is not imported, the output fields are:
     * account-id: The account id used to import the account metadata from plugin.
 
 [1]: https://github.com/nervosnetwork/ckb-system-scripts/blob/master/c/secp256k1_blake160_sighash_all.c
 [2]: https://github.com/obsidiansystems/ckb-plugin-ledger"),
+                App::new("new-quantum")
+                    .about("Create a password-protected SLH-DSA account")
+                    .arg(Arg::with_name("parameter-set").long("parameter-set").takes_value(true)
+                        .default_value("SLH-DSA-SHA2-128s")
+                        .validator(quantum::validate_parameter_set)
+                        .about("FIPS 205 parameter set, e.g. SLH-DSA-SHAKE-256f")),
+                App::new("quantum-address")
+                    .about("Show addresses for a stored SLH-DSA account")
+                    .arg(lock_arg().required(true)
+                        .validator(|input| FixedHashParser::<H256>::default().validate(input))
+                        .about("32-byte SLH-DSA lock argument")),
+                App::new("import-quantum")
+                    .about("Import an SLH-DSA PKCS#8 DER key. The original file remains unencrypted.")
+                    .arg(arg_privkey_path.clone().required(true)
+                        .validator(|input| FilePathParser::new(true).validate(input))),
                 App::new("new").about("Create a new account and print related information."),
                 App::new("import")
                     .about("Import an unencrypted private key from <privkey-path> and create a new account.")
@@ -124,7 +143,7 @@ impl<'a> AccountSubCommand<'a> {
                     ),
                 App::new("update")
                     .about("Update password of an account")
-                    .arg(lock_arg().required(true)),
+                    .arg(account_lock_arg().required(true)),
                 App::new("upgrade")
                     .about("Upgrade an account to latest json format")
                     .arg(lock_arg().required(true)),
@@ -190,7 +209,7 @@ impl<'a> AccountSubCommand<'a> {
                     .arg(arg_derive_path),
                 App::new("remove")
                     .about("Print information about how to remove an account")
-                    .arg(lock_arg().required(true)),
+                    .arg(account_lock_arg().required(true)),
             ])
     }
 }
@@ -198,6 +217,35 @@ impl<'a> AccountSubCommand<'a> {
 impl CliSubCommand for AccountSubCommand<'_> {
     fn process(&mut self, matches: &ArgMatches, _debug: bool) -> Result<Output, String> {
         match matches.subcommand() {
+            (cmd @ ("new-quantum" | "import-quantum"), Some(m)) => {
+                eprintln!("Choose a password to protect your quantum account. Keep it safe.");
+                let password = Zeroizing::new(read_password(true, None)?);
+                let account = if cmd == "new-quantum" {
+                    eprintln!(
+                        "Generating your quantum key. This may take a while, so please be patient."
+                    );
+                    QuantumAccount::generate(
+                        self.key_store,
+                        m.value_of("parameter-set").unwrap(),
+                        password.as_bytes(),
+                    )?
+                } else {
+                    let raw = Zeroizing::new(
+                        fs::read(m.value_of("privkey-path").unwrap()).map_err(|e| e.to_string())?,
+                    );
+                    let der =
+                        SecretDocument::try_from(raw.as_slice()).map_err(|e| e.to_string())?;
+                    QuantumAccount::import(self.key_store, &der, password.as_bytes())?
+                };
+                Ok(Output::new_output(quantum_account_json(&account)?))
+            }
+            ("quantum-address", Some(m)) => {
+                let arg: H256 = FixedHashParser::<H256>::default().from_matches(m, "lock-arg")?;
+                let path = QuantumAccount::path(self.key_store.keys_dir(), &arg)?;
+                Ok(Output::new_output(quantum_account_json(
+                    &QuantumAccount::read(&path, &arg)?,
+                )?))
+            }
             ("list", Some(m)) => {
                 let mut accounts = self.plugin_mgr.keystore_handler().list_account()?;
                 // Sort by file path name
@@ -208,7 +256,7 @@ impl CliSubCommand for AccountSubCommand<'_> {
                 self.key_store
                     .refresh_dir()
                     .map_err(|err| err.to_string())?;
-                let resp = accounts
+                let mut resp = accounts
                     .into_iter()
                     .enumerate()
                     .map(|(idx, (data, source))| {
@@ -252,6 +300,28 @@ impl CliSubCommand for AccountSubCommand<'_> {
                         }
                     })
                     .collect::<Vec<_>>();
+                for (arg, path) in QuantumAccount::paths(self.key_store.keys_dir())? {
+                    let account = match QuantumAccount::read(&path, &arg) {
+                        Ok(account) => account,
+                        Err(err) => {
+                            eprintln!("Skipping invalid quantum account {}: {err}", path.display());
+                            continue;
+                        }
+                    };
+                    let mut info = quantum_account_json(&account)?;
+                    if partial_fields {
+                        let network = if only_mainnet_address {
+                            "mainnet"
+                        } else {
+                            "testnet"
+                        };
+                        info = serde_json::json!({format!("{arg:#x}"): info["address"][network]});
+                    } else {
+                        info["#"] = resp.len().into();
+                        info["source"] = ACCOUNT_SOURCE_FS.into();
+                    }
+                    resp.push(info);
+                }
                 Ok(Output::new_output(resp))
             }
             ("new", _) => {
@@ -320,11 +390,20 @@ impl CliSubCommand for AccountSubCommand<'_> {
             ("import-keystore", Some(m)) => {
                 let path: PathBuf = FilePathParser::new(true).from_matches(m, "path")?;
 
-                let old_password = read_password(false, Some("Decrypt password"))?;
-                let new_password = Some(read_password(false, None)?);
+                let old_password = Zeroizing::new(read_password(false, Some("Decrypt password"))?);
                 let content = fs::read_to_string(path).map_err(|err| err.to_string())?;
                 let data: serde_json::Value =
                     serde_json::from_str(&content).map_err(|err| err.to_string())?;
+                if data.get("parameter_set").is_some() {
+                    let account: QuantumAccount =
+                        serde_json::from_value(data).map_err(|e| e.to_string())?;
+                    let (der, _) = account.decrypt(old_password.as_bytes())?;
+                    let new_password = Zeroizing::new(read_password(true, None)?);
+                    let account =
+                        QuantumAccount::import(self.key_store, &der, new_password.as_bytes())?;
+                    return Ok(Output::new_output(quantum_account_json(&account)?));
+                }
+                let new_password = Some(read_password(false, None)?);
                 let master_privkey = Key::from_json(&data, old_password.as_bytes())
                     .map(|key| key.master_privkey().clone())
                     .map_err(|err| err.to_string())?;
@@ -342,15 +421,22 @@ impl CliSubCommand for AccountSubCommand<'_> {
                 Ok(Output::new_output(resp))
             }
             ("update", Some(m)) => {
-                let lock_arg: H160 =
-                    FixedHashParser::<H160>::default().from_matches(m, "lock-arg")?;
+                let lock_arg = AccountId::lock_arg(m.value_of("lock-arg").unwrap())?;
                 let old_password = read_password(false, Some("Old password"))?;
-                let new_passsword = read_password(true, Some("New password"))?;
-                self.plugin_mgr.keystore_handler().update_password(
-                    lock_arg,
-                    old_password,
-                    new_passsword,
-                )?;
+                let new_password = read_password(true, Some("New password"))?;
+                match lock_arg {
+                    AccountId::Sighash(arg) => self.plugin_mgr.keystore_handler().update_password(
+                        arg,
+                        old_password,
+                        new_password,
+                    )?,
+                    AccountId::Quantum(arg) => QuantumAccount::update(
+                        self.key_store,
+                        &arg,
+                        Zeroizing::new(old_password).as_bytes(),
+                        Zeroizing::new(new_password).as_bytes(),
+                    )?,
+                }
                 Ok(Output::new_success())
             }
             ("upgrade", Some(m)) => {
@@ -502,12 +588,15 @@ impl CliSubCommand for AccountSubCommand<'_> {
                 Ok(Output::new_output(resp))
             }
             ("remove", Some(m)) => {
-                let lock_arg: H160 =
-                    FixedHashParser::<H160>::default().from_matches(m, "lock-arg")?;
-                let filepath = self
-                    .key_store
-                    .get_filepath(&lock_arg)
-                    .map_err(|err| err.to_string())?;
+                let filepath = match AccountId::lock_arg(m.value_of("lock-arg").unwrap())? {
+                    AccountId::Sighash(arg) => self
+                        .key_store
+                        .get_filepath(&arg)
+                        .map_err(|err| err.to_string())?,
+                    AccountId::Quantum(arg) => {
+                        QuantumAccount::path(self.key_store.keys_dir(), &arg)?
+                    }
+                };
                 eprintln!("WARNING: please remove it CAREFULLY! Once you remove it you may lost all assets owned by this key and it's sub-keys");
                 let resp = serde_json::json!({
                     "filepath": filepath.to_string_lossy()
@@ -517,4 +606,16 @@ impl CliSubCommand for AccountSubCommand<'_> {
             _ => Err(Self::subcommand("account").generate_usage()),
         }
     }
+}
+
+fn quantum_account_json(account: &QuantumAccount) -> Result<serde_json::Value, String> {
+    let args = account.lock_arg.as_bytes();
+    Ok(serde_json::json!({
+        "lock_arg": account.lock_arg,
+        "parameter_set": account.parameter_set,
+        "address": {
+            "mainnet": quantum::address(NetworkType::Mainnet, args)?.to_string(),
+            "testnet": quantum::address(NetworkType::Testnet, args)?.to_string(),
+        }
+    }))
 }

@@ -199,6 +199,45 @@ impl ArgParser<H160> for FixedHashParser<H160> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum AccountId {
+    Sighash(H160),
+    Quantum(H256),
+}
+
+impl AccountId {
+    pub fn lock_arg(input: &str) -> Result<Self, String> {
+        let bytes = HexParser.parse(input)?;
+        H160::from_slice(&bytes)
+            .map(Self::Sighash)
+            .or_else(|_| H256::from_slice(&bytes).map(Self::Quantum))
+            .map_err(|_| "Expected a 20-byte or 32-byte lock argument".into())
+    }
+
+    pub fn parse(input: &str, network: Option<NetworkType>) -> Result<Self, String> {
+        if let Ok(id) = Self::lock_arg(input) {
+            return Ok(id);
+        }
+        let address = AddressParser::default()
+            .set_network_opt(network)
+            .parse(input)?;
+        let payload = address.payload();
+        if super::quantum::is_quantum_address(&address, network.unwrap_or(address.network())) {
+            return H256::from_slice(&payload.args())
+                .map(Self::Quantum)
+                .map_err(|e| e.to_string());
+        }
+        if payload.hash_type() == ScriptHashType::Type
+            && payload.code_hash(Some(address.network())) == SIGHASH_TYPE_HASH.pack()
+        {
+            return H160::from_slice(&payload.args())
+                .map(Self::Sighash)
+                .map_err(|e| e.to_string());
+        }
+        Err("Expected a sighash or quantum-resistant address".into())
+    }
+}
+
 #[derive(Default)]
 pub struct PathParser {
     should_exists: bool,
@@ -626,6 +665,26 @@ mod tests {
         assert!(FixedHashParser::<H256>::default()
             .parse("71d52d9c1c693a4136513d7c62b0a6441b14ced02518650fe673dfcb6c016ccccc")
             .is_err());
+    }
+
+    #[test]
+    fn signing_account_accepts_sighash_and_rejects_unrelated_scripts() {
+        let arg = H160::default();
+        let payload = AddressPayload::from_pubkey_hash(arg.clone());
+        let address = Address::new(NetworkType::Mainnet, payload, true).to_string();
+        for input in [address, format!("{arg:#x}")] {
+            assert_eq!(
+                AccountId::parse(&input, Some(NetworkType::Mainnet)).unwrap(),
+                AccountId::Sighash(arg.clone())
+            );
+        }
+        let payload = AddressPayload::new_full(
+            ScriptHashType::Type,
+            Default::default(),
+            Bytes::from(vec![0; 32]),
+        );
+        let address = Address::new(NetworkType::Mainnet, payload, true).to_string();
+        assert!(AccountId::parse(&address, None).is_err());
     }
 
     #[test]
